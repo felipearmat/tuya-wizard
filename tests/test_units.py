@@ -96,3 +96,145 @@ class LeakCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrigateCameraTests(unittest.TestCase):
+    """Camera setup in Frigate: hardware choice, sub-stream, keeping manual tuning."""
+
+    VAINFO_OK = {
+        "return_code": 0,
+        "stdout": "VAProfileH264Main               :\tVAEntrypointVLD\n"
+                  "VAProfileHEVCMain               :\tVAEntrypointVLD\n",
+    }
+
+    def setUp(self):
+        from custom_components.tuya_wizard import frigate_integration
+        self.fi = frigate_integration
+
+    def test_hwaccel_vaapi_when_decoder_exists(self):
+        args, note = self.fi.choose_hwaccel(self.VAINFO_OK, "h264")
+        self.assertEqual(args, "preset-vaapi")
+        self.assertIn("VA-API", note)
+
+    def test_hwaccel_software_without_vaapi(self):
+        self.assertEqual(self.fi.choose_hwaccel({"return_code": 1, "stdout": ""}, "h264")[0], [])
+        self.assertEqual(self.fi.choose_hwaccel(None, "h264")[0], [])
+
+    def test_hwaccel_software_when_codec_not_decoded(self):
+        vainfo = {"return_code": 0, "stdout": "VAProfileH264Main :\tVAEntrypointVLD\n"}
+        self.assertEqual(self.fi.choose_hwaccel(vainfo, "hevc")[0], [])
+
+    def test_build_config_uses_sub_stream_and_keeps_tuning(self):
+        config = {"cameras": {"garagem": {
+            "objects": {"track": ["person", "car"]},
+            "record": {"enabled": True, "continuous": {"days": 0}},
+            "detect": {"fps": 3},
+        }}}
+        self.fi.build_camera_config(config, "garagem", "rtsp://u:p@192.0.2.10:8554/stream0",
+                                    "rtsp://u:p@192.0.2.10:8554/stream1", "preset-vaapi", (640, 360))
+        cam = config["cameras"]["garagem"]
+        self.assertEqual(cam["objects"], {"track": ["person", "car"]})
+        self.assertEqual(cam["record"], {"enabled": True, "continuous": {"days": 0}})
+        self.assertEqual(cam["detect"], {"fps": 3, "width": 640, "height": 360})
+        self.assertEqual(cam["ffmpeg"]["hwaccel_args"], "preset-vaapi")
+        self.assertEqual([i["roles"] for i in cam["ffmpeg"]["inputs"]], [["record"], ["detect"]])
+        self.assertIn("garagem_sub", config["go2rtc"]["streams"])
+
+    def test_build_config_without_sub_stream(self):
+        config = {"go2rtc": {"streams": {"cam_sub": ["old"]}}}
+        self.fi.build_camera_config(config, "cam", "rtsp://u:p@192.0.2.10:554/onvif1", None, [], (640, 360))
+        self.assertNotIn("cam_sub", config["go2rtc"]["streams"])
+        self.assertEqual(config["cameras"]["cam"]["ffmpeg"]["inputs"][0]["roles"], ["record", "detect"])
+        self.assertTrue(config["cameras"]["cam"]["record"]["enabled"])
+
+    def test_probe_waits_for_rtsp_and_finds_sub(self):
+        calls = {"n": 0}
+        now = [0.0]
+
+        def probe(url):
+            calls["n"] += 1
+            if now[0] < 10:
+                return []
+            if url.endswith("/stream0"):
+                return [{"codec_type": "video", "codec_name": "h264", "width": 2304, "height": 1296}]
+            if url.endswith("/stream1"):
+                return [{"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360}]
+            return []
+
+        def sleep(s):
+            now[0] += s
+
+        found = self.fi._probe_rtsp("192.0.2.10", "pw", wait_s=60, retry_s=5,
+                                    probe=probe, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual((found["port"], found["path"], found["sub_path"]), (8554, "stream0", "stream1"))
+        self.assertEqual(self.fi._detect_size(found), (640, 360))
+
+    def test_probe_gives_up_after_wait(self):
+        now = [0.0]
+        found = self.fi._probe_rtsp("192.0.2.10", "pw", wait_s=20, retry_s=5, probe=lambda u: [],
+                                    sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+        self.assertIsNone(found)
+        self.assertLessEqual(now[0], 20)
+
+
+class _FakeCamera:
+    """Minimal tinytuya.Device stand-in for the camera local-enable profile."""
+
+    def __init__(self, dps, answer_238):
+        self.dps = dict(dps)
+        self.answer_238 = answer_238
+        self.writes = []
+
+    def set_socketTimeout(self, _):
+        pass
+
+    def status(self):
+        return {"dps": dict(self.dps)}
+
+    def set_value(self, dp, value):
+        self.writes.append((dp, value))
+        if dp == 238:
+            answer = self.answer_238(value)
+            if '"res": "ok"' in answer:
+                self.dps["239"] = True
+            return {"dps": {"238": answer}}
+        self.dps[str(dp)] = value
+        return {"dps": {str(dp): value}}
+
+
+class LocalEnableTests(unittest.TestCase):
+    def setUp(self):
+        from custom_components.tuya_wizard import local_enable
+        from custom_components.tuya_wizard.models import DeviceInfo
+        self.le = local_enable
+        self.device = DeviceInfo(device_id="abcdefgh1234", name="Cam", slug="cam", ip="192.0.2.10",
+                                 local_key="k", category="sp")
+
+    def _run(self, fake):
+        with mock.patch.object(self.le.tinytuya, "Device", return_value=fake):
+            return {r.step: r for r in self.le.apply(self.device, "segredo")}
+
+    def test_password_ok_is_reported(self):
+        fake = _FakeCamera({"237": False, "239": False}, lambda v: '{"res": "ok"}')
+        res = self._run(fake)
+        self.assertEqual(res["Definir senha ONVIF"].status, "ok")
+        self.assertIn("confirmou", res["Definir senha ONVIF"].detail)
+
+    def test_password_skipped_when_already_set(self):
+        fake = _FakeCamera({"237": True, "239": True}, lambda v: '{"res": "ok"}')
+        res = self._run(fake)
+        self.assertEqual(res["Definir senha ONVIF"].status, "skip")
+        self.assertFalse(any(dp == 238 for dp, _ in fake.writes))
+
+    def test_wrong_old_password_is_an_error(self):
+        fake = _FakeCamera({"237": False, "239": False}, lambda v: '{"errcode": 1}')
+        res = self._run(fake)
+        self.assertEqual(res["Definir senha ONVIF"].status, "error")
+        self.assertIn("senha antiga", res["Definir senha ONVIF"].detail)
+
+    def test_warns_when_239_stays_false(self):
+        fake = _FakeCamera({"237": False, "239": False}, lambda v: "")
+        fake.answer_238 = lambda v: ""  # camera accepts silently and keeps DP 239 false
+        res = self._run(fake)
+        self.assertEqual(res["Definir senha ONVIF"].status, "warn")
+        self.assertIn("Smart Life", res["Definir senha ONVIF"].detail)

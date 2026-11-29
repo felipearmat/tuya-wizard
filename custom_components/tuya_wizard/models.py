@@ -95,5 +95,5 @@ class CardTemplateDeleteRequest(BaseModel):
 
 class StepResult(BaseModel):
     step: str
-    status: str  # "ok" | "error" | "skip"
+    status: str  # "ok" | "warn" | "error" | "skip"
     detail: str = ""

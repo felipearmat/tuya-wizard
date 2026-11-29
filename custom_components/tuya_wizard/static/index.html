@@ -125,6 +125,7 @@
   .log-dev  { color: var(--accent2); font-weight: 600; }
   .log-ok   { color: var(--ok); }
   .log-err  { color: var(--err); }
+  .log-warn { color: var(--warn); }
   .log-info { color: var(--text-dim); }
 
   /* ── Animations ── */
@@ -825,8 +826,8 @@ async function doProvision() {
       } else if (event === 'step') {
         done++;
         pill.textContent = `${done} / ${selected.length}`;
-        const icon     = data.ok ? '✅' : '❌';
-        const cls      = data.ok ? 'log-ok' : 'log-err';
+        const icon     = data.warn ? '⚠️' : (data.ok ? '✅' : '❌');
+        const cls      = data.warn ? 'log-warn' : (data.ok ? 'log-ok' : 'log-err');
         const devLabel = data.device ? `<span class="log-dev">[${data.device}]</span> ` : '';
         log(`<span class="log-icon">${icon}</span>${devLabel}<span class="${cls}">${data.step}:</span> <span class="log-info">${data.detail}</span>`);
         $('active-step-label').textContent = `${data.device || ''} — ${data.step}`;

@@ -136,6 +136,7 @@ async def run(
                         "device": device.slug,
                         "step": f"local_enable:{result.step}",
                         "ok": result.status != "error",
+                        "warn": result.status == "warn",
                         "detail": result.detail,
                     },
                 )

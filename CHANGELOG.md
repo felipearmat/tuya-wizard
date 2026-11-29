@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+Camera setup in Frigate without manual fixes:
+
+- Local enable reads the camera's real answers: DP 238 (`{"res": "ok"}`, or `errcode` 1 = old
+  password does not match, 2 = invalid new password) is shown instead of a fixed "ok"; DP 239
+  is read before (the password step is skipped when it is already set) and after (a warning
+  explains that ONVIF may turn off at the next reboot and how to fix it in the Smart Life app);
+  DP 237 is read back at the end.
+- The RTSP probe keeps trying for up to 60 s after ONVIF is enabled (cameras restart their RTSP
+  server for a while after the password write).
+- The camera's sub-stream (`stream1` / `onvif2`) is used for detection and the main stream for
+  recording; the detection size follows the sub-stream.
+- The server is checked before writing the camera: Frigate's `/api/vainfo` and the stream codec
+  decide `hwaccel_args` (`preset-vaapi` when VA-API decodes the codec, `[]` otherwise, since a
+  hardware preset that does not work leaves the camera with no image). The detector in use is
+  reported.
+- Re-adding a camera keeps its existing tuning (objects, zones, record retention, detect fps);
+  only the inputs, detect size and hwaccel are set.
+- Frigate is restarted after saving and the step only reports success once the camera's frames
+  arrive (up to 90 s).
+- Warnings show as ⚠️ in the provisioning log.
+
 ## 0.7.5
 
 - Model catalog (`catalogo.py`): each Tuya product (product_id) gets one JSON file with the full
