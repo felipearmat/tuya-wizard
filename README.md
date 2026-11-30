@@ -9,8 +9,13 @@ A Home Assistant custom integration that discovers your Tuya devices (cloud + lo
 - **Discovery**: queries your Tuya IoT Platform project for devices, scans the local network for their IPs, and pulls each device's full DP (data point) schema from the cloud so every controllable feature — not just whatever happens to be reporting live — gets exposed.
 - **Provisioning**: writes the discovered devices straight into your existing LocalTuya config entry. No manual LocalTuya YAML/UI editing.
 - **Local capability enablement**: some devices (e.g. cameras) ship with local-control features such as ONVIF disabled by default; the wizard enables them via a local DP write during provisioning, using a password you provide.
+- **Model catalog**: each product gets a JSON file with its full thing model (vendor DPs the short cloud specification hides, with code, type, unit, scale and range), so energy/power readings reach LocalTuya with the right scale and read-only DPs become sensors. Reviewed files ship in `modelos/`; new products are learned into `<config>/tuya_wizard/modelos/`.
+- **Cameras in Frigate** (optional, when Frigate is found): after enabling ONVIF it reports the camera's real answer to the password change (DP 238/239), waits for the RTSP server, uses the sub-stream for detection, picks `hwaccel_args` from the server's VA-API support, keeps any tuning already in the camera block, restarts Frigate and only reports success once frames arrive.
+- **Tuya Proxy Companion**: cameras are registered in the [Tuya Proxy Companion](https://github.com/felipearmat/tuya-proxy-companion) add-on (local motion events into Frigate), if it is installed.
+- **Cloud tab**: optionally block a device from reaching the Tuya cloud and run a leak check.
+- **Homes**: choose which Tuya home to discover after entering the credentials; the last choice per account is remembered.
 - **Card generation**: automatically generates and deploys a generic Lovelace card per provisioned device, rendering the right control (toggle/dropdown/slider) for each DP type.
-- **Removal**: cleanly removes a device from LocalTuya and its orphaned entity/device registry entries.
+- **Removal**: cleanly removes a device from LocalTuya (and from the Companion, for cameras) and its orphaned entity/device registry entries.
 
 ## Requirements
 
@@ -27,7 +32,7 @@ Set your Tuya IoT Platform credentials during setup, or later via **Settings > D
 
 ## Status
 
-The backend (discovery, provisioning, local-enable, card generation) is functional and REST/SSE-driven. A dedicated in-panel UI is still in progress — see the `static/` panel for current status.
+Working end to end from the side-panel UI (`static/index.html`): discovery, provisioning, local enable, Frigate, Companion, cloud tab, cards and removal. Planned next (0.8.1): a per-device "retry Frigate" button, marking already-added devices in discovery, and a complete removal that also cleans Frigate, the generated card and modem rules. See [CHANGELOG](CHANGELOG.md) and [TESTING](TESTING.md).
 
 ## License
 
