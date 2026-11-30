@@ -30,7 +30,7 @@ Camera setup in Frigate without manual fixes:
   specification hides (raw phase data, unnamed "DP 1xx") are described with code, type, unit,
   scale and range. Known products are read from the file (no cloud call); unknown ones are fetched
   once, probed on the LAN and saved with `"revisado": false` for the user to review names.
-  Files live in `<config>/tuya_wizard/modelos/`; bundled reviewed files in `modelos/`.
+  Files live in `<config>/tuya_wizard/modelos/`; the integration also reads a bundled `modelos/` folder (empty for now).
 - Scale and unit are passed to LocalTuya (`scaling` = 10^-scale), so energy and power readings
   come out in the right magnitude.
 - Values `0` and `False` are no longer dropped when reading the device locally.
