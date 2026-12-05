@@ -1,11 +1,19 @@
 {
   "domain": "tuya_wizard",
   "name": "Tuya Wizard",
-  "version": "0.9.0",
+  "codeowners": [
+    "@felipearmat"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "frontend",
+    "http"
+  ],
   "documentation": "https://github.com/felipearmat/tuya-wizard",
-  "requirements": ["tinytuya>=1.15.0"],
-  "dependencies": ["frontend"],
-  "codeowners": ["@felipearmat"],
   "iot_class": "local_push",
-  "config_flow": true
+  "issue_tracker": "https://github.com/felipearmat/tuya-wizard/issues",
+  "requirements": [
+    "tinytuya>=1.15.0"
+  ],
+  "version": "0.9.0"
 }
