@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from custom_components.tuya_wizard import cloud_block, companion, discovery  # noqa: E402
+from custom_components.tuya_wizard import cloud_block, companion, discovery, privacy_guard as pg  # noqa: E402
 from custom_components.tuya_wizard.dp_mapper import map_dp  # noqa: E402
 from custom_components.tuya_wizard.models import TuyaCredentials  # noqa: E402
 
@@ -92,6 +92,68 @@ class LeakCheckTests(unittest.TestCase):
         with mock.patch.object(cloud_block.tinytuya, "Cloud", return_value=fake):
             r = cloud_block.leak_check(TuyaCredentials(access_id="x", access_secret="y"), "d1", 1000)
         self.assertFalse(r["leaking"])
+
+
+class PrivacyGuardTests(unittest.TestCase):
+    IP = "192.0.2.121"
+    DOMS = ["lifeaiot.com", "iot-dns.com"]
+
+    def test_merge_adds_marker_and_rules_keeping_others(self):
+        cur = ["||ads.example^", "@@||ok.example^"]
+        new = pg.merge_rules(cur, "garagem", self.IP, self.DOMS, True)
+        self.assertEqual(new[:2], cur)
+        self.assertEqual(new[2:], ["! tuya_wizard garagem", "||lifeaiot.com^$client=192.0.2.121",
+                                   "||iot-dns.com^$client=192.0.2.121"])
+
+    def test_merge_is_idempotent_and_removes_legacy_marker(self):
+        legacy = ["x", "! guarda-cameras garagem", "||lifeaiot.com^$client=192.0.2.121",
+                  "||iot-dns.com^$client=192.0.2.121"]
+        once = pg.merge_rules(legacy, "garagem", self.IP, self.DOMS, True)
+        self.assertNotIn("! guarda-cameras garagem", once)
+        self.assertEqual(once, pg.merge_rules(once, "garagem", self.IP, self.DOMS, True))
+        self.assertTrue(pg.rules_present(once, self.IP, self.DOMS))
+
+    def test_merge_allow_removes_only_this_device(self):
+        other = ["! tuya_wizard sala", "||lifeaiot.com^$client=192.0.2.99"]
+        cur = other + pg.rules_for(self.IP, self.DOMS) + ["! tuya_wizard garagem"]
+        self.assertEqual(pg.merge_rules(cur, "garagem", self.IP, self.DOMS, False), other)
+
+    def test_querylog_domains(self):
+        q = [{"client": self.IP, "question": {"name": "a1-us.lifeaiot.com"}},
+             {"client": self.IP, "question": {"name": "m1.lifeaiot.com."}},
+             {"client": self.IP, "question": {"name": "1.15.168.192.in-addr.arpa"}},
+             {"client": "192.0.2.5", "question": {"name": "google.com"}},
+             {"client": self.IP, "question": {"name": "ap.iot-dns.com"}},
+             {"client": self.IP, "question": {"name": "wpad.arpa.home"}},
+             {"client": self.IP, "question": {"name": "x.arpa.wlan0"}},
+             {"client": self.IP, "question": {"name": "#.arpa.#"}}]
+        self.assertEqual(pg.domains_from_querylog(q, self.IP), ["lifeaiot.com", "iot-dns.com"])
+
+    def test_onvif_year_and_credentials(self):
+        xml = "<tt:UTCDateTime><tt:Time/><tt:Date><tt:Year>1970</tt:Year></tt:Date></tt:UTCDateTime>"
+        self.assertEqual(pg.year_from_onvif(xml), 1970)
+        self.assertIsNone(pg.year_from_onvif("<fault/>"))
+        raw = "path: rtsp://admin:fake@pw@192.0.2.121:8554/stream0\n other: rtsp://admin:x@192.0.2.12:554/a"
+        self.assertEqual(pg.onvif_credentials_from_frigate(raw, "192.0.2.121"), ("admin", "fake@pw"))
+        self.assertIsNone(pg.onvif_credentials_from_frigate(raw, "192.0.2.1"))
+        env = pg.onvif_time_envelope("admin", "pw", b"0" * 16, "2026-12-05T00:00:00Z")
+        self.assertIn("GetSystemDateAndTime", env)
+        self.assertNotIn(">pw<", env)  # digest only, never the password
+
+    def test_outside_windows(self):
+        logs = [{"event_time": 1_000_000}, {"event_time": 2_000_000}, {"event_time": 9_000_000}]
+        out = pg.outside_windows(logs, [[1_900_000, 2_100_000]])
+        self.assertEqual([lg["event_time"] for lg in out], [1_000_000, 9_000_000])
+        # the cloud logs a little late: 4 min after the window still counts as inside
+        self.assertEqual(pg.outside_windows([{"event_time": 2_340_000}], [[1_900_000, 2_100_000]]), [])
+
+    def test_leak_check_passes_types_and_returns_logs(self):
+        fake = mock.MagicMock()
+        fake.cloudrequest.return_value = {"success": True, "result": {"logs": [{"event_time": 5, "code": "online"}]}}
+        with mock.patch.object(cloud_block.tinytuya, "Cloud", return_value=fake):
+            r = cloud_block.leak_check(TuyaCredentials(access_id="x", access_secret="y"), "d1", 1, "1,7", 50)
+        self.assertEqual(fake.cloudrequest.call_args.kwargs["query"]["type"], "1,7")
+        self.assertEqual(r["logs"], [{"event_time": 5, "code": "online"}])
 
 
 if __name__ == "__main__":

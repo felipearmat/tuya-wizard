@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0
+
+Per-device "high privacy" through AdGuard Home, replacing the Tuya Proxy Companion block:
+
+- New privacy guard (`privacy_guard.py`): for each guarded device, AdGuard user rules valid only
+  for its IP (`||<domain>^$client=<ip>`, under a `! tuya_wizard <slug>` marker) are written
+  directly to every registered AdGuard (main and reserve DNS), keeping all other user rules.
+  Re-checked every minute; if an AdGuard does not answer the state is "erro" and nothing is opened.
+- Clock window: every 5 min the camera's clock is read over ONVIF (read only; credentials from
+  the Frigate config, else the default ONVIF password). A year below 2025 (power loss on cheap
+  cameras that only set the time through the cloud) opens the cloud for that device only until
+  the clock is right (at most 5 min), with a notification that clears itself.
+- Leak check every hour: Tuya cloud log entries (online and reports) outside the windows raise a
+  notification.
+- Entities per guarded device: `switch.alta_privacidade_<slug>` (on = blocked) and
+  `sensor.guarda_privacidade_<slug>` (`bloqueada` / `janela_aberta` / `liberada` / `erro`).
+- Event `tuya_wizard_privacy` (`window_opened`, `window_closed`, `clock_not_fixed`, `leak`,
+  `state`) so an install can add its own reactions (router firewall rule, its own alert queue);
+  the built-in notifications can be turned off (`notify` setting).
+- Cloud tab rewritten: AdGuard list (passwords never sent back to the page), "Proteger" with
+  domain suggestions from the AdGuard query log, block/allow, leak check, remove from the guard.
+- `cloud_block` keeps only the leak check (now with log types, size and the raw logs).
+
 ## 0.8.0
 
 Camera setup in Frigate without manual fixes:

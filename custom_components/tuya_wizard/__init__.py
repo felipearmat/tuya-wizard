@@ -16,7 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from . import card_store, cloud_block, companion, discovery, provisioner, remover
+from . import card_store, companion, discovery, privacy_guard, provisioner, remover
 from .const import (
     CONF_FRIGATE_URL,
     CONF_ONVIF_DEFAULT_PASSWORD,
@@ -36,7 +36,7 @@ from .models import (
 
 _LOGGER = logging.getLogger(__name__)
 _STATIC = Path(__file__).parent / "static"
-PLATFORMS: list[str] = ["binary_sensor"]
+PLATFORMS: list[str] = ["binary_sensor", "switch", "sensor"]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -88,6 +88,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         sync = companion.CompanionSync(hass)
         await sync.async_start()
         domain_data["companion"] = sync
+
+    # Per-device cloud block through AdGuard (replaces the Companion block).
+    if "privacy" not in domain_data:
+        guard = privacy_guard.PrivacyGuard(hass)
+        await guard.async_start()
+        domain_data["privacy"] = guard
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
@@ -413,7 +419,7 @@ class TuyaWizardProvisionView(HomeAssistantView):
 
 
 class TuyaWizardCloudView(HomeAssistantView):
-    """GET/POST /api/tuya_wizard/cloud — per-device cloud block (needs the Companion)."""
+    """GET/POST /api/tuya_wizard/cloud — per-device cloud block through AdGuard (privacy guard)."""
 
     url = "/api/tuya_wizard/cloud"
     name = "api:tuya_wizard:cloud"
@@ -421,13 +427,42 @@ class TuyaWizardCloudView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
 
+    def _guard(self) -> privacy_guard.PrivacyGuard:
+        return self._hass.data[DOMAIN]["privacy"]
+
     async def get(self, request: web.Request) -> web.Response:
         if (resp := _admin_required(request)) is not None:
             return resp
-        sync = self._hass.data.get(DOMAIN, {}).get("companion")
-        available = bool(sync and await sync.async_available())
+        guard = self._guard()
+        devices = []
+        for entry in self._hass.config_entries.async_entries("localtuya"):
+            for dev_id, dev in entry.data.get("devices", {}).items():
+                g = guard.devices.get(dev_id)
+                devices.append(
+                    {
+                        "device_id": dev_id,
+                        "name": dev.get("friendly_name", dev_id),
+                        "ip": dev.get("host", ""),
+                        "guarded": bool(g),
+                        "enabled": bool(g and g.get("enabled", True)),
+                        "domains": (g or {}).get("domains", []),
+                        "slug": (g or {}).get("slug"),
+                        "state": guard.state.get(dev_id, {}),
+                        "leak": (g or {}).get("leak"),
+                    }
+                )
+        devices.sort(key=lambda d: (not d["guarded"], d["name"].lower()))
         return self.json(
-            {"companion": available, "devices": cloud_block.list_devices(self._hass)}
+            {
+                # Passwords never leave the server; the page only learns that one is set.
+                "adguards": [
+                    {"name": a.get("name", ""), "url": a["url"], "username": a.get("username", ""),
+                     "has_password": bool(a.get("password"))}
+                    for a in guard.adguards
+                ],
+                "settings": guard.settings,
+                "devices": devices,
+            }
         )
 
     async def post(self, request: web.Request) -> web.Response:
@@ -435,29 +470,82 @@ class TuyaWizardCloudView(HomeAssistantView):
             return resp
         try:
             body = await request.json()
-            device_id = str(body["device_id"])
-            action = body.get("action", "block")
+            action = str(body.get("action", ""))
         except Exception:
             return _error("JSON inválido", "invalid_json", 400)
+        guard = self._guard()
+
+        if action == "save_adguards":
+            old = {a["url"]: a for a in guard.adguards}
+            new = []
+            for a in body.get("adguards", []):
+                url = str(a.get("url", "")).strip().rstrip("/")
+                if not url.startswith(("http://", "https://")):
+                    return _error(f"Endereço inválido: {url}", "invalid_url", 422)
+                pw = a.get("password")
+                if pw is None:  # unchanged: keep the stored one
+                    pw = old.get(url, {}).get("password", "")
+                new.append({"name": str(a.get("name", "")).strip() or url, "url": url,
+                            "username": str(a.get("username", "")).strip(), "password": pw})
+            results = [await guard.async_test_adguard(a) for a in new]
+            guard.adguards = new
+            await guard.async_save()
+            await guard.async_pass()
+            return self.json({"ok": all(r[0] for r in results),
+                              "results": [{"name": a["name"], "ok": r[0], "detail": r[1]} for a, r in zip(new, results)]})
+
+        if action == "settings":
+            for k, v in (body.get("settings") or {}).items():
+                if k in privacy_guard.DEFAULT_SETTINGS:
+                    guard.settings[k] = type(privacy_guard.DEFAULT_SETTINGS[k])(v)
+            await guard.async_save()
+            return self.json({"ok": True, "settings": guard.settings})
+
+        device_id = str(body.get("device_id", ""))
+        dev = None
+        for entry in self._hass.config_entries.async_entries("localtuya"):
+            dev = entry.data.get("devices", {}).get(device_id) or dev
+
+        if action == "suggest_domains":
+            ip = (dev or {}).get("host") or str(body.get("ip", ""))
+            if not ip:
+                return _error("Aparelho sem IP", "no_ip", 422)
+            return self.json({"domains": await guard.async_suggest_domains(ip)})
+
+        if action == "guard":  # start guarding (or update domains)
+            if not dev:
+                return _error("Aparelho não encontrado no LocalTuya", "not_found", 404)
+            if not dev.get("host"):
+                return _error("Aparelho sem IP: reserve um IP fixo para ele no roteador primeiro", "no_ip", 422)
+            if not guard.adguards:
+                return _error("Cadastre ao menos um AdGuard primeiro", "no_adguard", 422)
+            domains = [d.strip().lower() for d in body.get("domains", []) if str(d).strip()]
+            if not domains:
+                return _error("Informe ao menos um domínio da nuvem do aparelho", "no_domains", 422)
+            # Optional name/slug: the slug fixes the entity ids (switch.alta_privacidade_<slug>) and stays after the first time.
+            name = str(body.get("name") or dev.get("friendly_name", device_id)).strip()
+            g = await guard.async_add_device(device_id, name, dev["host"], domains, body.get("slug"))
+            return self.json({"ok": True, "state": guard.state.get(device_id, {}), "slug": g["slug"]})
+
+        if device_id not in guard.devices:
+            return _error("Aparelho não está na guarda de privacidade", "not_guarded", 404)
+
+        if action in ("enable", "disable"):
+            await guard.async_set_enabled(device_id, action == "enable")
+            return self.json({"ok": True, "state": guard.state.get(device_id, {})})
+
+        if action == "unguard":
+            ok = await guard.async_remove_device(device_id)
+            return self.json({"ok": ok, "detail": "Regras retiradas" if ok else "Algum AdGuard não respondeu"},
+                             status_code=200 if ok else 409)
+
         if action == "leak_check":
-            entry = _current_entry(self._hass)
-            creds = _build_creds(entry.data) if entry else None
-            sync = self._hass.data.get(DOMAIN, {}).get("companion")
-            since = ((sync.devices if sync else {}).get(device_id) or {}).get("blocked_since")
-            if not creds or not since:
-                return _error("Bloqueio sem data de início ou sem credenciais", "no_block", 422)
-            try:
-                result = await self._hass.async_add_executor_job(
-                    cloud_block.leak_check, creds, device_id, since
-                )
-            except Exception as exc:
-                _LOGGER.warning("Leak check failed: %s", exc)
-                return _error("Falha ao consultar a nuvem Tuya", "leak_check_failed", 502)
-            return self.json(result)
-        ok, msg = await cloud_block.set_block(
-            self._hass, device_id, action == "block"
-        )
-        return self.json({"ok": ok, "detail": msg}, status_code=200 if ok else 409)
+            g = guard.devices[device_id]
+            g["last_leak"] = 0
+            await guard.async_pass(only=device_id)
+            return self.json({"ok": True, "leak": guard.devices[device_id].get("leak")})
+
+        return _error("Ação desconhecida", "unknown_action", 400)
 
 
 class TuyaWizardRemoveView(HomeAssistantView):

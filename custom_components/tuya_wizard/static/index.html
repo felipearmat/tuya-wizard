@@ -278,20 +278,30 @@
 
   </div><!-- /tab-remove -->
 
-  <!-- CLOUD TAB: per-device cloud block through the Tuya Proxy Companion -->
+  <!-- CLOUD TAB: per-device cloud block through AdGuard (privacy guard) -->
   <div id="tab-cloud" class="hidden">
     <div class="card">
-      <h2>☁️ Bloquear a nuvem por aparelho</h2>
-      <p class="hint" id="cloud-companion"></p>
+      <h2>☁️ Alta privacidade por aparelho</h2>
+      <p class="hint">O Home Assistant bloqueia, só para o IP do aparelho, os endereços da nuvem dele em todos os AdGuard cadastrados (o principal e o reserva). Os outros aparelhos não mudam. Cada aparelho ganha a chave <code>switch.alta_privacidade_…</code> e o sensor <code>sensor.guarda_privacidade_…</code>.</p>
       <div class="hint" style="border-left:3px solid var(--warn,#c80);padding:8px 12px;margin:10px 0">
         <strong>Antes de bloquear, saiba:</strong>
         <ul style="margin:6px 0 0 18px">
-          <li><strong>Pode vazar.</strong> O bloqueio desvia o tráfego do aparelho pelo Home Assistant, mas o roteador ainda responde a ele de vez em quando, e nessas janelas uma mensagem escapa para a nuvem. Use "Verificar vazamento" depois de algumas horas.</li>
-          <li><strong>Câmeras Tuya podem parar de detectar movimento.</strong> Elas conferem o certificado da nuvem e não aceitam o Home Assistant no lugar dela; muitas só geram o evento de movimento depois de falar com a nuvem. Para câmeras, prefira a detecção do Frigate.</li>
-          <li><strong>Se o Home Assistant ou o Companion parar, o bloqueio para</strong> (a nuvem volta) e é refeito sozinho quando eles voltam.</li>
-          <li>Para parear de novo ou atualizar o firmware, libere a nuvem e bloqueie de novo depois.</li>
+          <li><strong>Câmeras que perdem o relógio</strong> (falta de energia) só acertam a hora pela nuvem e ficam sem vídeo. A guarda confere o relógio pelo ONVIF e, se ele perder, abre a nuvem só dessa câmera até a hora acertar (no máximo alguns minutos), avisa e fecha sozinha.</li>
+          <li><strong>Pode vazar</strong> se o aparelho usar endereços fixos em vez de nomes. A guarda confere o registro da nuvem Tuya de hora em hora e avisa; aí use também o bloqueio no roteador (abaixo).</li>
+          <li><strong>Funções que dependem da nuvem param</strong> (app do fabricante fora de casa, notificações do app). Para câmeras, use a detecção do Frigate.</li>
+          <li>O aparelho precisa de IP fixo (reserva no roteador). Os aparelhos devem usar o AdGuard como DNS.</li>
         </ul>
       </div>
+
+      <details id="cloud-ag-box" style="margin:10px 0">
+        <summary><strong>AdGuard Home</strong> <span id="cloud-ag-sum" class="hint"></span></summary>
+        <p class="hint">Cadastre todos os AdGuard que os aparelhos usam como DNS. Sem usuário = sem senha (AdGuard local do Home Assistant). Deixe a senha em branco para manter a já gravada.</p>
+        <div id="cloud-ag-list"></div>
+        <button class="btn btn-sm btn-secondary" onclick="agAddRow()">+ AdGuard</button>
+        <button class="btn btn-sm btn-primary" onclick="agSave()">Salvar e testar</button>
+        <div id="cloud-ag-result" class="hint"></div>
+      </details>
+
       <details style="margin:10px 0">
         <summary><strong>Bloqueio firme no roteador (recomendado junto)</strong></summary>
         <ol style="margin:8px 0 0 18px">
@@ -301,7 +311,7 @@
           <li><em>TP-Link:</em> Segurança → Controle de acesso (ou Controle dos pais) → bloquear o aparelho para a internet.</li>
           <li><em>Intelbras:</em> Firewall → Filtro de IP/MAC → bloquear o IP de origem para a WAN.</li>
           <li><em>OpenWrt:</em> Rede → Firewall → Regras de tráfego → origem lan com o IP do aparelho, destino wan, ação reject.</li>
-          <li>Alternativa mais fácil, se o roteador tiver: uma rede Wi-Fi só para aparelhos inteligentes, sem acesso à internet.</li>
+          <li>Com a regra do roteador, a janela do relógio só funciona se a regra também for aberta nela. Automações podem usar o evento <code>tuya_wizard_privacy</code> (<code>window_opened</code> / <code>window_closed</code>).</li>
         </ol>
       </details>
       <div id="cloud-list"><p class="hint">Carregando…</p></div>
@@ -364,46 +374,100 @@ function switchTab(name) {
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
-async function loadCloud() {
+const CLOUD_STATE = { bloqueada: '🔒 bloqueada', janela_aberta: '⏳ janela aberta (relógio)', liberada: '🔓 liberada', erro: '⚠ erro' };
+let cloudData = null;
+
+async function cloudPost(body) {
+  const r = await apiFetch('/cloud', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok && !d.error) d.error = 'Falhou (' + r.status + ')';
+  return d;
+}
+
+function agRow(a = {}) {
+  return `<div class="ag-row" style="display:flex;gap:6px;flex-wrap:wrap;margin:4px 0">
+    <input class="ag-name" placeholder="nome" value="${esc(a.name)}" style="width:110px">
+    <input class="ag-url" placeholder="http://192.168.0.2:3000" value="${esc(a.url)}" style="flex:1;min-width:180px">
+    <input class="ag-user" placeholder="usuário" value="${esc(a.username)}" style="width:100px">
+    <input class="ag-pass" type="password" placeholder="${a.has_password ? '(gravada)' : 'senha'}" style="width:110px">
+    <button class="btn btn-sm btn-secondary" onclick="this.parentElement.remove()">✕</button></div>`;
+}
+function agAddRow() { $('cloud-ag-list').insertAdjacentHTML('beforeend', agRow()); }
+
+async function agSave() {
+  const rows = [...document.querySelectorAll('#cloud-ag-list .ag-row')];
+  const adguards = rows.map(r => {
+    const pw = r.querySelector('.ag-pass').value;
+    return { name: r.querySelector('.ag-name').value, url: r.querySelector('.ag-url').value,
+             username: r.querySelector('.ag-user').value, password: pw === '' ? null : pw };
+  }).filter(a => a.url.trim());
+  const d = await cloudPost({ action: 'save_adguards', adguards });
+  $('cloud-ag-result').innerHTML = d.error ? `⚠ ${esc(d.error)}`
+    : d.results.map(x => `${x.ok ? '✓' : '⚠'} ${esc(x.name)}: ${esc(x.detail)}`).join('<br>');
+  loadCloud(true);
+}
+
+async function loadCloud(keepAg = false) {
   const wrap = $('cloud-list');
   try {
     const r = await apiFetch('/cloud');
-    const d = await r.json();
-    $('cloud-companion').innerHTML = d.companion
-      ? '✓ Tuya Proxy Companion rodando: o bloqueio está disponível.'
-      : '⚠ O <strong>Tuya Proxy Companion</strong> não está instalado ou não está rodando. Sem ele, o bloqueio por aparelho não está disponível; use o bloqueio no roteador.';
+    const d = cloudData = await r.json();
+    $('cloud-ag-sum').textContent = d.adguards.length ? `(${d.adguards.length} cadastrado(s))` : '— nenhum cadastrado: cadastre antes de bloquear';
+    if (!d.adguards.length) $('cloud-ag-box').open = true;
+    if (!keepAg) $('cloud-ag-list').innerHTML = (d.adguards.length ? d.adguards : [{}]).map(agRow).join('');
     if (!d.devices.length) { wrap.innerHTML = '<p class="hint">Nenhum aparelho no LocalTuya.</p>'; return; }
     wrap.innerHTML = '<table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left">Aparelho</th><th style="text-align:left">IP</th><th style="text-align:left">Nuvem</th><th></th></tr></thead><tbody>' +
-      d.devices.map(dev => `<tr>
-        <td>${esc(dev.name)}</td><td>${esc(dev.ip || '—')}</td>
-        <td id="cloud-st-${esc(dev.device_id)}">${dev.blocked ? '🔒 bloqueada desde ' + new Date(dev.blocked_since).toLocaleString('pt-BR') : 'liberada'}</td>
-        <td style="white-space:nowrap">
-          <button class="btn btn-sm ${dev.blocked ? 'btn-secondary' : 'btn-primary'}" ${d.companion ? '' : 'disabled'}
-            onclick="setCloud('${esc(dev.device_id)}', ${dev.blocked ? 'false' : 'true'})">${dev.blocked ? 'Liberar' : 'Bloquear'}</button>
-          ${dev.blocked ? `<button class="btn btn-sm btn-secondary" onclick="leakCheck('${esc(dev.device_id)}')">Verificar vazamento</button>` : ''}
-        </td></tr>`).join('') + '</tbody></table>';
+      d.devices.map(dev => {
+        const id = esc(dev.device_id), st = dev.state || {};
+        let cell = 'liberada (fora da guarda)';
+        if (dev.guarded) {
+          cell = CLOUD_STATE[st.state] || '…';
+          if (st.state === 'erro' && st.erro) cell += ': ' + esc(st.erro);
+          if (st.ano_do_relogio) cell += ` · relógio ${esc(st.ano_do_relogio)}`;
+          if (st.ultima_janela) cell += ` · última janela ${new Date(st.ultima_janela.inicio).toLocaleString('pt-BR')} (${st.ultima_janela.duracao_s} s${st.ultima_janela.acertou ? '' : ', não acertou'})`;
+          if (dev.leak) cell += dev.leak.fora_da_janela ? ` · ⚠ <strong>${dev.leak.fora_da_janela} contato(s) com a nuvem</strong>` : ' · sem vazamento';
+          cell += `<br><span class="hint">${dev.domains.map(esc).join(', ')}</span>`;
+        }
+        const btns = !dev.guarded
+          ? `<button class="btn btn-sm btn-primary" ${dev.ip ? '' : 'disabled'} onclick="cloudGuard('${id}')">Proteger</button>`
+          : `<button class="btn btn-sm ${dev.enabled ? 'btn-secondary' : 'btn-primary'}" onclick="cloudAct('${id}','${dev.enabled ? 'disable' : 'enable'}')">${dev.enabled ? 'Liberar' : 'Bloquear'}</button>
+             <button class="btn btn-sm btn-secondary" onclick="cloudGuard('${id}')">Domínios</button>
+             <button class="btn btn-sm btn-secondary" onclick="cloudAct('${id}','leak_check')">Verificar vazamento</button>
+             <button class="btn btn-sm btn-secondary" onclick="cloudUnguard('${id}')">Tirar da guarda</button>`;
+        return `<tr><td>${esc(dev.name)}</td><td>${esc(dev.ip || '—')}</td><td id="cloud-st-${id}">${cell}</td><td style="white-space:nowrap">${btns}</td></tr>`;
+      }).join('') + '</tbody></table>';
   } catch (e) { wrap.innerHTML = `<p style="color:var(--err)">Erro: ${esc(e.message)}</p>`; }
 }
 
-async function setCloud(id, block) {
-  if (block && !confirm('Bloquear a nuvem deste aparelho? Leia os avisos acima (câmeras podem parar de detectar movimento).')) return;
-  const r = await apiFetch('/cloud', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ device_id: id, action: block ? 'block' : 'unblock' }) });
-  const d = await r.json();
-  if (!d.ok) alert(d.detail || d.error || 'Falhou');
-  loadCloud();
+async function cloudGuard(id) {
+  const dev = cloudData.devices.find(x => x.device_id === id);
+  let doms = dev.domains;
+  if (!doms.length) {
+    $(`cloud-st-${id}`).textContent = 'procurando no AdGuard os endereços que ele consulta…';
+    const s = await cloudPost({ action: 'suggest_domains', device_id: id });
+    doms = s.domains || [];
+  }
+  const txt = prompt(`Domínios da nuvem de "${dev.name}" a bloquear (separados por vírgula).\n` +
+    'Sugeridos pelo histórico do AdGuard; tire os que não forem da nuvem do fabricante.', doms.join(', '));
+  if (txt === null) { loadCloud(true); return; }
+  const domains = txt.split(',').map(s => s.trim()).filter(Boolean);
+  const d = await cloudPost({ action: 'guard', device_id: id, domains });
+  if (d.error) alert(d.error);
+  loadCloud(true);
 }
 
-async function leakCheck(id) {
-  const cell = $(`cloud-st-${id}`);
-  cell.textContent = 'verificando na nuvem…';
-  const r = await apiFetch('/cloud', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ device_id: id, action: 'leak_check' }) });
-  const d = await r.json();
-  if (!r.ok) { cell.textContent = d.error || 'falha na verificação'; return; }
-  cell.innerHTML = d.leaking
-    ? `⚠ <strong>vazando</strong>: a nuvem recebeu ${d.count} registro(s) depois do bloqueio (último ${new Date(d.last).toLocaleString('pt-BR')}). Faça o bloqueio no roteador.`
-    : '🔒 bloqueada, sem vazamento desde o início';
+async function cloudAct(id, action) {
+  $(`cloud-st-${id}`).textContent = action === 'leak_check' ? 'verificando na nuvem…' : 'aplicando…';
+  const d = await cloudPost({ action, device_id: id });
+  if (d.error) alert(d.error);
+  loadCloud(true);
+}
+
+async function cloudUnguard(id) {
+  if (!confirm('Tirar o aparelho da guarda? As regras dele saem dos AdGuard e a nuvem fica liberada.')) return;
+  const d = await cloudPost({ action: 'unguard', device_id: id });
+  if (d.error || !d.ok) alert(d.error || d.detail);
+  loadCloud(true);
 }
 
 function log(html, container = 'log') {
